@@ -4,6 +4,12 @@ import tensorflow as tf
 import tensorflow_hub as hub
 import gradio as gr
 from collections import Counter
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import imageio_ffmpeg
 
 
 # ============================================================
@@ -512,198 +518,276 @@ def predict_image(image):
     )
 
 
+
 # ============================================================
-# VIDEO PREDICTION
+# FFMPEG
 # ============================================================
+
+def find_ffmpeg():
+    """
+    Find a REAL FFmpeg executable.
+    """
+    try:
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return str(exe)
+    except Exception:
+        pass
+
+    project_root = Path(__file__).resolve().parent
+
+    candidates = [
+        project_root / "venv" / "ffmpeg-9.0" / "bin" / "ffmpeg.exe",
+        project_root / "venv" / "ffmpeg-9.0" / "ffmpeg.exe",
+        project_root / "ffmpeg-9.0" / "bin" / "ffmpeg.exe",
+        project_root / "ffmpeg-9.0" / "ffmpeg.exe",
+    ]
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    return shutil.which("ffmpeg")
+
+
+def convert_to_browser_mp4(input_path, output_path):
+    """
+    Convert OpenCV's temporary video to browser-friendly H.264 MP4.
+    """
+
+    ffmpeg = find_ffmpeg()
+
+    if ffmpeg is None:
+        raise RuntimeError(
+            "FFmpeg was not found.\n\n"
+            "Run:\n"
+            "pip install imageio-ffmpeg\n\n"
+            "Then restart the app."
+        )
+
+    command = [
+        ffmpeg,
+        "-y",
+        "-i", str(input_path),
+        "-r", "30",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-movflags", "+faststart",
+        "-an",
+        str(output_path),
+    ]
+
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            "FFmpeg conversion failed:\n\n" +
+            result.stderr[-4000:]
+        )
+
+    if not Path(output_path).exists() or Path(output_path).stat().st_size == 0:
+        raise RuntimeError("FFmpeg did not create a valid output video.")
+
+    return str(output_path)
+
 
 def predict_video(video_path):
 
     if video_path is None:
+        return None, "Please upload a video."
 
-        return (
-            None,
-            "Please upload a video."
-        )
+    if isinstance(video_path, dict):
+        video_path = video_path.get("path") or video_path.get("name")
 
+    video_path = str(video_path)
 
-    cap = cv2.VideoCapture(
-        video_path
-    )
+    if not os.path.exists(video_path):
+        return None, "❌ Uploaded video file was not found."
 
+    cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
+        return None, "❌ Could not open the uploaded video."
 
-        return (
-            None,
-            "❌ Could not open video."
-        )
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not np.isfinite(fps) or fps <= 0:
+        fps = 30.0
 
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    fps = cap.get(
-        cv2.CAP_PROP_FPS
-    )
+    if frame_width <= 0 or frame_height <= 0:
+        cap.release()
+        return None, "❌ Could not read video dimensions."
 
-    if fps <= 0:
+    temp_dir = Path(tempfile.mkdtemp(prefix="cricket_shot_"))
+    temp_video = temp_dir / "processed_temp.mp4"
 
-        fps = 30
+    project_root = Path(__file__).resolve().parent
+    final_video = project_root / "processed_cricket_video.mp4"
 
-
-    frame_width = int(
-        cap.get(
-            cv2.CAP_PROP_FRAME_WIDTH
-        )
-    )
-
-    frame_height = int(
-        cap.get(
-            cv2.CAP_PROP_FRAME_HEIGHT
-        )
-    )
-
-
-    total_frames = int(
-        cap.get(
-            cv2.CAP_PROP_FRAME_COUNT
-        )
-    )
-
-
-    # --------------------------------------------------------
-    # Output video
-    # --------------------------------------------------------
-
-    output_path = "processed_cricket_video.mp4"
-
-    fourcc = cv2.VideoWriter_fourcc(
-        *"mp4v"
-    )
+    try:
+        if final_video.exists():
+            final_video.unlink()
+    except Exception:
+        pass
 
     writer = cv2.VideoWriter(
-        output_path,
-        fourcc,
-        fps,
-        (
-            frame_width,
-            frame_height
-        )
+        str(temp_video),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        float(fps),
+        (frame_width, frame_height),
     )
 
+    if not writer.isOpened():
+        cap.release()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return None, "❌ Could not create temporary output video."
 
     predictions = []
-
     frame_number = 0
 
+    # Latest valid pose is reused between analyzed frames.
+    last_keypoints = None
+    last_prediction = None
+    last_confidence = 0.0
+    last_good_points = 0
 
-    # --------------------------------------------------------
-    # Process video
-    # --------------------------------------------------------
+    FRAME_SKIP = 3
 
-    while True:
+    try:
+        while True:
 
-        ret, frame = cap.read()
+            ret, frame = cap.read()
 
-        if not ret:
-            break
+            if not ret:
+                break
 
+            frame_number += 1
 
-        frame_number += 1
+            # Analyze first frame and every 3rd frame afterwards.
+            process_this_frame = (
+                frame_number == 1 or frame_number % FRAME_SKIP == 0
+            )
 
+            if process_this_frame:
 
-        # Process every 3rd frame
-        process_this_frame = (
-            frame_number % 3 == 0
-        )
+                try:
+                    keypoints = extract_pose(frame)
 
-
-        if process_this_frame:
-
-            try:
-
-                keypoints = extract_pose(
-                    frame
-                )
-
-
-                good_points = int(
-                    np.sum(
-                        keypoints[:, 2]
-                        >= POSE_THRESHOLD
-                    )
-                )
-
-
-                if good_points >= 8:
-
-                    predicted_class, confidence, probabilities = (
-                        classify_pose(
-                            keypoints
+                    good_points = int(
+                        np.sum(
+                            keypoints[:, 2] >= POSE_THRESHOLD
                         )
                     )
 
+                    if good_points >= 8:
 
-                    if confidence >= PREDICTION_THRESHOLD:
+                        last_keypoints = keypoints
+                        last_good_points = good_points
 
-                        predictions.append(
-                            predicted_class
-                        )
+                        (
+                            predicted_class,
+                            confidence,
+                            probabilities,
+                        ) = classify_pose(keypoints)
 
+                        last_prediction = predicted_class
+                        last_confidence = confidence
 
-                    # Draw pose
-                    frame = draw_pose(
-                        frame,
-                        keypoints
+                        if confidence >= PREDICTION_THRESHOLD:
+                            predictions.append(predicted_class)
+
+                except Exception as e:
+                    print(
+                        f"[VIDEO FRAME ERROR] "
+                        f"Frame {frame_number}: {e}"
                     )
 
+            # Draw green points and skeleton on every output frame.
+            if last_keypoints is not None:
 
-                    # Draw result
+                frame = draw_pose(
+                    frame,
+                    last_keypoints
+                )
+
+                if last_prediction is not None:
                     frame = draw_result(
                         frame,
-                        predicted_class,
-                        confidence,
-                        good_points
+                        last_prediction,
+                        last_confidence,
+                        last_good_points
                     )
 
+            writer.write(frame)
 
-            except Exception:
-                pass
+    finally:
+        cap.release()
+        writer.release()
 
+    if frame_number == 0:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return None, "❌ No frames were read from the uploaded video."
 
-        writer.write(
-            frame
+    try:
+        convert_to_browser_mp4(
+            temp_video,
+            final_video
         )
+    except Exception as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return None, f"❌ Video conversion failed:\n{e}"
 
+    shutil.rmtree(temp_dir, ignore_errors=True)
 
-    cap.release()
+    # Verify that the final MP4 is readable.
+    check_cap = cv2.VideoCapture(str(final_video))
+    check_fps = check_cap.get(cv2.CAP_PROP_FPS)
+    check_frames = int(check_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    check_width = int(check_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    check_height = int(check_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    check_cap.release()
 
-    writer.release()
+    print("\nVIDEO OUTPUT CHECK")
+    print("File      :", final_video)
+    print("FPS       :", check_fps)
+    print("Frames    :", check_frames)
+    print("Size      :", check_width, "x", check_height)
+    print("File size :", final_video.stat().st_size, "bytes")
 
-
-    # --------------------------------------------------------
-    # Final video result
-    # --------------------------------------------------------
+    if (
+        not final_video.exists()
+        or final_video.stat().st_size == 0
+        or check_frames <= 0
+    ):
+        return None, "❌ Final MP4 could not be verified."
 
     if len(predictions) == 0:
 
         result = (
-            "❌ No confident shot detected.\n\n"
-            f"Frames analyzed: {frame_number}"
+            "⚠️ VIDEO RESULT\n"
+            "────────────────────────────\n\n"
+            "No high-confidence shot detected.\n\n"
+            f"Frames        : {frame_number}\n"
+            f"Predictions   : {len(predictions)}"
         )
 
     else:
 
-        counter = Counter(
-            predictions
-        )
+        counter = Counter(predictions)
 
-        final_shot, count = (
-            counter.most_common(1)[0]
-        )
+        final_shot, count = counter.most_common(1)[0]
 
-        stability = (
-            count /
-            len(predictions)
-        )
-
+        stability = count / len(predictions)
 
         result = (
             "🏏 VIDEO RESULT\n"
@@ -714,16 +798,13 @@ def predict_video(video_path):
             f"Predictions   : {len(predictions)}"
         )
 
-
-    return (
-        output_path,
-        result
-    )
+    return str(final_video), result
 
 
 # ============================================================
 # CAMERA IMAGE PREDICTION
 # ============================================================
+
 
 def predict_camera(image):
 
@@ -869,8 +950,9 @@ with gr.Blocks(
             with gr.Column():
 
                 video_input = gr.Video(
-                    label="Upload Cricket Video"
-                )
+                    label="Upload Cricket Video",
+                    sources=["upload"]
+                )   
 
 
                 video_button = gr.Button(
@@ -1036,5 +1118,13 @@ if __name__ == "__main__":
     print("=" * 60)
     print("CRICKET SHOT DETECTOR WEB APP")
     print("=" * 60)
+
+    ffmpeg_path = find_ffmpeg()
+
+    if ffmpeg_path:
+        print("FFmpeg:", ffmpeg_path)
+    else:
+        print("WARNING: FFmpeg not found.")
+        print("Run: pip install imageio-ffmpeg")
 
     app.launch()

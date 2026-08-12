@@ -1,9 +1,10 @@
-import cv2
 import os
+import cv2
 import numpy as np
-from collections import Counter
-
 import tensorflow as tf
+import subprocess
+import shutil
+from collections import Counter
 
 from pose_detection import detect_pose
 from normalize_pose import normalize_pose
@@ -13,7 +14,11 @@ from normalize_pose import normalize_pose
 # PATHS
 # ============================================================
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(
+    os.path.dirname(
+        os.path.abspath(__file__)
+    )
+)
 
 MODEL_PATH = os.path.join(
     BASE_DIR,
@@ -29,32 +34,60 @@ CLASSES_PATH = os.path.join(
 
 
 # ============================================================
+# FFMPEG PATH
+# ============================================================
+
+PROJECT_FFMPEG = os.path.join(
+    BASE_DIR,
+    "venv",
+    "ffmpeg-9.0",
+    "bin",
+    "ffmpeg.exe"
+)
+
+if os.path.exists(PROJECT_FFMPEG):
+    FFMPEG_PATH = PROJECT_FFMPEG
+else:
+    FFMPEG_PATH = shutil.which("ffmpeg")
+
+
+# ============================================================
 # LOAD MODEL
 # ============================================================
 
 print("Loading cricket shot model...")
 
-model = tf.keras.models.load_model(MODEL_PATH)
+model = tf.keras.models.load_model(
+    MODEL_PATH
+)
 
 classes = np.load(
     CLASSES_PATH,
     allow_pickle=True
 )
 
-classes = list(classes)
+classes = [
+    str(x)
+    for x in classes
+]
 
 print("Classes:", classes)
 
 
 # ============================================================
-# MOVE NET KEYPOINT CONNECTIONS
+# SKELETON CONNECTIONS
 # ============================================================
 
-POSE_CONNECTIONS = [
+SKELETON_CONNECTIONS = [
+
     (0, 1),
     (0, 2),
+
     (1, 3),
     (2, 4),
+
+    (0, 5),
+    (0, 6),
 
     (5, 6),
 
@@ -81,7 +114,11 @@ POSE_CONNECTIONS = [
 # DRAW POSE
 # ============================================================
 
-def draw_pose(frame, keypoints, confidence_threshold=0.20):
+def draw_pose(
+    frame,
+    keypoints,
+    threshold=0.20
+):
 
     if keypoints is None:
         return frame
@@ -90,62 +127,86 @@ def draw_pose(frame, keypoints, confidence_threshold=0.20):
 
     points = []
 
-    # --------------------------------------------------------
-    # KEYPOINT FORMAT
-    # [x, y, confidence]
-    # --------------------------------------------------------
+    # MoveNet format:
+    #
+    # [y, x, confidence]
 
     for point in keypoints:
 
-        x = float(point[0])
-        y = float(point[1])
+        y = float(point[0])
+        x = float(point[1])
         confidence = float(point[2])
 
-        # MoveNet coordinates are normally normalized
-        if 0 <= x <= 1 and 0 <= y <= 1:
+        if confidence >= threshold:
 
-            px = int(x * width)
-            py = int(y * height)
+            px = int(
+                x * width
+            )
 
-        else:
+            py = int(
+                y * height
+            )
 
-            px = int(x)
-            py = int(y)
-
-        if confidence >= confidence_threshold:
-
-            points.append((px, py))
-
-            # Green point
-            cv2.circle(
-                frame,
-                (px, py),
-                5,
-                (0, 255, 0),
-                -1
+            points.append(
+                (px, py)
             )
 
         else:
 
-            points.append(None)
+            points.append(
+                None
+            )
+
 
     # --------------------------------------------------------
-    # DRAW CONNECTIONS
+    # Draw skeleton
     # --------------------------------------------------------
 
-    for start, end in POSE_CONNECTIONS:
+    for start, end in SKELETON_CONNECTIONS:
 
-        if start < len(points) and end < len(points):
+        if (
+            start < len(points)
+            and end < len(points)
+        ):
 
-            if points[start] is not None and points[end] is not None:
+            if (
+                points[start] is not None
+                and points[end] is not None
+            ):
 
                 cv2.line(
                     frame,
                     points[start],
                     points[end],
-                    (0, 255, 0),
-                    2
+                    (255, 0, 0),
+                    3
                 )
+
+
+    # --------------------------------------------------------
+    # Draw GREEN keypoints
+    # --------------------------------------------------------
+
+    for point in points:
+
+        if point is not None:
+
+            cv2.circle(
+                frame,
+                point,
+                7,
+                (0, 255, 0),
+                -1
+            )
+
+            cv2.circle(
+                frame,
+                point,
+                10,
+                (255, 255, 255),
+                2
+            )
+
 
     return frame
 
@@ -156,34 +217,98 @@ def draw_pose(frame, keypoints, confidence_threshold=0.20):
 
 def predict_shot(keypoints):
 
-    pose = normalize_pose(keypoints)
+    pose = normalize_pose(
+        keypoints
+    )
 
     pose = np.asarray(
         pose,
         dtype=np.float32
     )
 
-    pose = np.expand_dims(
-        pose,
-        axis=0
+    pose = pose.reshape(
+        1,
+        34
     )
 
-    predictions = model.predict(
+    prediction = model.predict(
         pose,
         verbose=0
     )[0]
 
-    class_index = int(
-        np.argmax(predictions)
+    index = int(
+        np.argmax(prediction)
     )
+
+    shot = classes[index]
 
     confidence = float(
-        predictions[class_index]
+        prediction[index]
     )
 
-    shot = classes[class_index]
+    return (
+        shot,
+        confidence,
+        prediction
+    )
 
-    return shot, confidence, predictions
+
+# ============================================================
+# CONVERT VIDEO TO H264
+# ============================================================
+
+def convert_to_h264(
+    input_video,
+    output_video
+):
+
+    if FFMPEG_PATH is None:
+
+        raise RuntimeError(
+            "FFmpeg not found."
+        )
+
+    command = [
+
+        FFMPEG_PATH,
+
+        "-y",
+
+        "-i",
+        input_video,
+
+        "-c:v",
+        "libx264",
+
+        "-preset",
+        "veryfast",
+
+        "-crf",
+        "23",
+
+        "-pix_fmt",
+        "yuv420p",
+
+        "-movflags",
+        "+faststart",
+
+        "-an",
+
+        output_video
+    ]
+
+    print(
+        "\nConverting video to H.264..."
+    )
+
+    subprocess.run(
+        command,
+        check=True
+    )
+
+    print(
+        "H.264 conversion completed!"
+    )
 
 
 # ============================================================
@@ -192,8 +317,7 @@ def predict_shot(keypoints):
 
 def process_video(
     input_path,
-    output_path,
-    frame_skip=5
+    output_path
 ):
 
     print()
@@ -201,24 +325,24 @@ def process_video(
     print("CRICKET VIDEO ANALYSIS")
     print("=" * 60)
 
-    # --------------------------------------------------------
-    # OPEN VIDEO
-    # --------------------------------------------------------
-
-    cap = cv2.VideoCapture(input_path)
+    cap = cv2.VideoCapture(
+        input_path
+    )
 
     if not cap.isOpened():
 
-        raise ValueError(
-            f"Could not open video: {input_path}"
+        raise RuntimeError(
+            "Could not open input video."
         )
+
 
     fps = cap.get(
         cv2.CAP_PROP_FPS
     )
 
     if fps <= 0:
-        fps = 25
+        fps = 30
+
 
     width = int(
         cap.get(
@@ -238,66 +362,82 @@ def process_video(
         )
     )
 
-    print("FPS:", fps)
-    print("Resolution:", width, "x", height)
-    print("Total Frames:", total_frames)
 
-    # --------------------------------------------------------
-    # OUTPUT DIRECTORY
-    # --------------------------------------------------------
-
-    output_dir = os.path.dirname(
-        output_path
+    print(
+        "FPS:",
+        fps
     )
 
-    if output_dir:
-        os.makedirs(
-            output_dir,
-            exist_ok=True
-        )
+    print(
+        "Resolution:",
+        width,
+        "x",
+        height
+    )
 
-    # --------------------------------------------------------
-    # VIDEO WRITER
-    # --------------------------------------------------------
+    print(
+        "Total Frames:",
+        total_frames
+    )
+
+
+    # ========================================================
+    # TEMP VIDEO
+    # ========================================================
+
+    temp_video = os.path.join(
+        BASE_DIR,
+        "temp_processed_video.mp4"
+    )
+
 
     fourcc = cv2.VideoWriter_fourcc(
         *"mp4v"
     )
 
     writer = cv2.VideoWriter(
-        output_path,
+        temp_video,
         fourcc,
         fps,
-        (width, height)
+        (
+            width,
+            height
+        )
     )
+
 
     if not writer.isOpened():
 
-        raise ValueError(
-            "Could not create output video."
+        cap.release()
+
+        raise RuntimeError(
+            "Could not create temporary video."
         )
 
-    # --------------------------------------------------------
+
+    # ========================================================
     # VARIABLES
-    # --------------------------------------------------------
+    # ========================================================
 
-    predictions_history = []
+    predictions = []
 
-    confidence_history = []
+    confidences = []
 
     frame_number = 0
+
+    last_keypoints = None
 
     last_shot = "Detecting..."
 
     last_confidence = 0.0
 
-    last_keypoints = None
 
-    processed_predictions = 0
+    # ========================================================
+    # PROCESS EVERY 10TH FRAME
+    # ========================================================
 
-    # --------------------------------------------------------
-    # PROCESS FRAMES
-    # --------------------------------------------------------
+    FRAME_SKIP = 10
+
 
     while True:
 
@@ -308,17 +448,18 @@ def process_video(
 
         frame_number += 1
 
+
         # ----------------------------------------------------
-        # Run AI only every N frames
+        # AI prediction
         # ----------------------------------------------------
 
-        if frame_number % frame_skip == 0:
+        if frame_number % FRAME_SKIP == 0:
 
             try:
 
-                keypoints = detect_pose(frame)
-
-                last_keypoints = keypoints
+                keypoints = detect_pose(
+                    frame
+                )
 
                 if keypoints is not None:
 
@@ -326,32 +467,45 @@ def process_video(
                         keypoints
                     )
 
-                    # Need 17 keypoints
-                    if keypoints.shape[0] >= 17:
 
-                        confidence = np.mean(
-                            keypoints[:, 2]
+                    if keypoints.shape == (17, 3):
+
+                        good_points = int(
+                            np.sum(
+                                keypoints[:, 2]
+                                >= 0.20
+                            )
                         )
 
-                        if confidence >= 0.20:
 
-                            shot, shot_confidence, _ = predict_shot(
+                        if good_points >= 8:
+
+                            shot, confidence, _ = (
+                                predict_shot(
+                                    keypoints
+                                )
+                            )
+
+
+                            last_keypoints = (
                                 keypoints
                             )
 
                             last_shot = shot
 
-                            last_confidence = shot_confidence
+                            last_confidence = (
+                                confidence
+                            )
 
-                            predictions_history.append(
+
+                            predictions.append(
                                 shot
                             )
 
-                            confidence_history.append(
-                                shot_confidence
+                            confidences.append(
+                                confidence
                             )
 
-                            processed_predictions += 1
 
             except Exception as e:
 
@@ -359,104 +513,133 @@ def process_video(
                     f"Frame {frame_number} error: {e}"
                 )
 
+
         # ----------------------------------------------------
-        # DRAW POSE
+        # Draw previous/latest pose
         # ----------------------------------------------------
 
         if last_keypoints is not None:
 
-            try:
+            frame = draw_pose(
+                frame,
+                last_keypoints
+            )
 
-                frame = draw_pose(
-                    frame,
-                    last_keypoints
-                )
 
-            except Exception:
-                pass
+        # ====================================================
+        # RESULT BOX
+        # ====================================================
 
-        # ----------------------------------------------------
-        # DRAW RESULT
-        # ----------------------------------------------------
-
-        # Background rectangle
         cv2.rectangle(
             frame,
             (20, 20),
-            (520, 115),
+            (520, 125),
             (0, 0, 0),
             -1
         )
 
-        # Shot
+
         cv2.putText(
             frame,
-            f"Shot: {last_shot}",
-            (35, 55),
+            f"SHOT: {last_shot}",
+            (35, 58),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.9,
             (0, 255, 0),
-            2,
+            3,
             cv2.LINE_AA
         )
 
-        # Confidence
+
         cv2.putText(
             frame,
             f"Confidence: {last_confidence * 100:.1f}%",
-            (35, 90),
+            (35, 92),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.65,
             (255, 255, 255),
             2,
             cv2.LINE_AA
         )
 
-        # Frame counter
+
         cv2.putText(
             frame,
             f"Frame: {frame_number}/{total_frames}",
-            (width - 300, 40),
+            (35, 115),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
+            0.5,
             (255, 255, 255),
-            2,
+            1,
             cv2.LINE_AA
         )
 
+
         # ----------------------------------------------------
-        # WRITE FRAME
+        # Write frame
         # ----------------------------------------------------
 
-        writer.write(frame)
-
-    # --------------------------------------------------------
-    # RELEASE
-    # --------------------------------------------------------
-
-    cap.release()
-    writer.release()
-
-    # --------------------------------------------------------
-    # FINAL RESULT
-    # --------------------------------------------------------
-
-    if len(predictions_history) > 0:
-
-        counts = Counter(
-            predictions_history
+        writer.write(
+            frame
         )
 
-        final_shot = counts.most_common(1)[0][0]
+
+    # ========================================================
+    # RELEASE
+    # ========================================================
+
+    cap.release()
+
+    writer.release()
+
+
+    # ========================================================
+    # CONVERT TO H264
+    # ========================================================
+
+    final_output = os.path.abspath(
+        output_path
+    )
+
+    convert_to_h264(
+        temp_video,
+        final_output
+    )
+
+
+    # Remove temporary video
+
+    if os.path.exists(
+        temp_video
+    ):
+
+        os.remove(
+            temp_video
+        )
+
+
+    # ========================================================
+    # FINAL RESULT
+    # ========================================================
+
+    if len(predictions) > 0:
+
+        counter = Counter(
+            predictions
+        )
+
+        final_shot = (
+            counter.most_common(1)[0][0]
+        )
 
         stability = (
-            counts[final_shot]
+            counter[final_shot]
             /
-            len(predictions_history)
+            len(predictions)
         ) * 100
 
-        avg_confidence = (
-            np.mean(confidence_history)
+        average_confidence = (
+            np.mean(confidences)
             * 100
         )
 
@@ -466,7 +649,8 @@ def process_video(
 
         stability = 0
 
-        avg_confidence = 0
+        average_confidence = 0
+
 
     print()
     print("=" * 60)
@@ -474,39 +658,45 @@ def process_video(
     print("=" * 60)
 
     print(
-        "Detected Shot :", final_shot
+        "Detected Shot :",
+        final_shot
     )
 
     print(
-        "Stability     :", f"{stability:.2f}%"
+        "Stability     :",
+        f"{stability:.2f}%"
     )
 
     print(
         "Avg Confidence:",
-        f"{avg_confidence:.2f}%"
+        f"{average_confidence:.2f}%"
     )
 
     print(
-        "Frames        :", total_frames
+        "Frames        :",
+        total_frames
     )
 
     print(
-        "Predictions   :", processed_predictions
+        "Predictions   :",
+        len(predictions)
     )
 
     print(
-        "Output Video  :", output_path
+        "Output Video  :",
+        final_output
     )
 
     print("=" * 60)
 
+
     return {
         "shot": final_shot,
         "stability": stability,
-        "confidence": avg_confidence,
+        "confidence": average_confidence,
         "frames": total_frames,
-        "predictions": processed_predictions,
-        "output_path": output_path
+        "predictions": len(predictions),
+        "output": final_output
     }
 
 
@@ -516,7 +706,7 @@ def process_video(
 
 if __name__ == "__main__":
 
-    test_video = os.path.join(
+    input_video = os.path.join(
         BASE_DIR,
         "test_videos",
         "cricket_shot.mp4"
@@ -528,12 +718,17 @@ if __name__ == "__main__":
         "processed_cricket_shot.mp4"
     )
 
+
     result = process_video(
-        test_video,
-        output_video,
-        frame_skip=10
+        input_video,
+        output_video
     )
 
-    print()
-    print("Final Result:")
-    print(result)
+
+    print(
+        "\nFINAL RESULT:"
+    )
+
+    print(
+        result
+    )
